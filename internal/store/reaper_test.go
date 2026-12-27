@@ -6,7 +6,21 @@ import (
 	"time"
 
 	"github.com/marcusPrado02/lab-002-rate-limiter/internal/clock"
+	"github.com/marcusPrado02/lab-002-rate-limiter/internal/limiter"
 	"github.com/marcusPrado02/lab-002-rate-limiter/internal/store"
+)
+
+// EN: compile-time proof that the store and every limiter can be a Reaper
+// target. The limiter package never imports store; these lines fail the
+// build if a Cleanup signature drifts.
+// PT: prova em tempo de compilação de que o store e cada limitador podem ser
+// alvo do Reaper. O pacote limiter nunca importa store; estas linhas quebram
+// o build se a assinatura de um Cleanup mudar.
+var (
+	_ store.Cleaner = (*store.MemoryStore)(nil)
+	_ store.Cleaner = (*limiter.TokenBucket)(nil)
+	_ store.Cleaner = (*limiter.LeakyBucket)(nil)
+	_ store.Cleaner = (*limiter.SlidingWindowCounter)(nil)
 )
 
 // TestReaper_LifecycleAndStop checks that the background loop really sweeps
