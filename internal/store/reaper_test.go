@@ -63,3 +63,74 @@ func TestReaper_LifecycleAndStop(t *testing.T) {
 	reaper.Stop()
 	reaper.Stop()
 }
+
+// TestReaper_DeterministicEviction checks one sweep against a known clock.
+//
+// EN — No ticker and no waiting: RunOnce is called directly and the
+// MockClock sets every age exactly. Three keys are written at t0, one of
+// them is written again at t0+45s, and the sweep runs at t0+65s with a 60 s
+// TTL. The two untouched keys are 65 s idle and go; the refreshed one is
+// only 20 s idle and stays, with its new value.
+//
+// PT — Sem ticker e sem espera: RunOnce é chamado direto e o MockClock
+// define cada idade com exatidão. Três chaves são gravadas em t0, uma delas
+// é gravada de novo em t0+45s, e a varredura roda em t0+65s com TTL de 60 s.
+// As duas não tocadas estão paradas há 65 s e saem; a renovada está parada
+// há só 20 s e fica, com o valor novo.
+func TestReaper_DeterministicEviction(t *testing.T) {
+	memStore := store.NewMemoryStore()
+	t0 := time.Date(2026, 10, 15, 10, 0, 0, 0, time.UTC)
+	mockClock := clock.NewMockClock(t0)
+
+	ttl := 60 * time.Second
+
+	// EN: Interval is irrelevant here; Start is never called.
+	// PT: Interval não importa aqui; Start nunca é chamado.
+	reaper := store.NewReaper(store.ReaperConfig{
+		Target:   memStore,
+		Interval: 10 * time.Second,
+		TTL:      ttl,
+		Clock:    mockClock,
+	})
+
+	memStore.Set("key-stale-1", "data-1", t0)
+	memStore.Set("key-stale-2", "data-2", t0)
+	memStore.Set("key-active", "data-3", t0)
+
+	if count := memStore.Len(); count != 3 {
+		t.Fatalf("expected 3 entries initially, got %d", count)
+	}
+
+	// EN: t0+45s, still inside the TTL. Set (not Get) is what refreshes
+	// LastAccess, so this is the write a limiter does after each decision.
+	// PT: t0+45s, ainda dentro do TTL. Set (não Get) é o que renova
+	// LastAccess, então esta é a gravação que um limitador faz depois de
+	// cada decisão.
+	mockClock.Advance(45 * time.Second)
+	t45 := mockClock.Now()
+	memStore.Set("key-active", "data-3-refreshed", t45)
+
+	// EN: t0+65s. Stale keys: 65 s > 60 s, evicted. Active key: 20 s, kept.
+	// PT: t0+65s. Chaves velhas: 65 s > 60 s, despejadas. Ativa: 20 s, fica.
+	mockClock.Advance(20 * time.Second)
+
+	deleted := reaper.RunOnce()
+	if deleted != 2 {
+		t.Fatalf("expected 2 stale keys deleted, got %d", deleted)
+	}
+
+	// EN: the returned count and the store's state must agree.
+	// PT: a contagem devolvida e o estado do store precisam bater.
+	if count := memStore.Len(); count != 1 {
+		t.Fatalf("expected exactly 1 surviving key, got %d", count)
+	}
+	if _, ok := memStore.Get("key-stale-1"); ok {
+		t.Fatalf("key-stale-1 should have been evicted")
+	}
+	if _, ok := memStore.Get("key-stale-2"); ok {
+		t.Fatal("key-stale-2 should have been evicted")
+	}
+	if val, ok := memStore.Get("key-active"); !ok || val != "data-3-refreshed" {
+		t.Fatalf("key-active should survive with value 'data-3-refreshed', got %v (ok=%v)", val, ok)
+	}
+}
