@@ -1,7 +1,9 @@
 package middleware_test
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -109,5 +111,82 @@ func TestMiddleware_HeadersAndRejection(t *testing.T) {
 	}
 	if errResp.RetryAfterSeconds != retryAfterSec {
 		t.Fatalf("expected %d seconds in JSON body, got %d", retryAfterSec, errResp.RetryAfterSeconds)
+	}
+}
+
+// brokenLimiter fails every call, like a limiter whose shared store is down.
+//
+// EN — It implements limiter.Limiter in the test package itself: the
+// middleware only sees the interface, so a fake with two methods is enough
+// to force the error path without a real backend.
+//
+// PT — Implementa limiter.Limiter no próprio pacote de teste: o middleware
+// só enxerga a interface, então um falso com dois métodos basta para forçar
+// o caminho de erro sem um backend real.
+type brokenLimiter struct{}
+
+func (brokenLimiter) Allow(ctx context.Context, key string, n int) (limiter.Result, error) {
+	return limiter.Result{}, fmt.Errorf("storage connection failure")
+}
+
+func (brokenLimiter) AllowAt(ctx context.Context, key string, n int, now time.Time) (limiter.Result, error) {
+	return limiter.Result{}, fmt.Errorf("storage connection failure")
+}
+
+// TestMiddleware_FailOpenPolicy checks that a broken limiter lets traffic
+// through when FailOpen is set.
+//
+// EN — Status 200 alone is not enough: the body proves the real handler
+// ran, not that the middleware answered 200 by itself.
+//
+// PT — Só o status 200 não basta: o corpo prova que o handler real rodou, e
+// não que o middleware respondeu 200 sozinho.
+func TestMiddleware_FailOpenPolicy(t *testing.T) {
+	dummyHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("business-success"))
+	})
+
+	mw := middleware.New(middleware.Config{
+		Limiter:  brokenLimiter{},
+		FailOpen: true,
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/orders", nil)
+	mw(dummyHandler).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on fail-open, got %d", rec.Code)
+	}
+	if rec.Body.String() != "business-success" {
+		t.Fatalf("expected business-success body, got %q", rec.Body.String())
+	}
+}
+
+// TestMiddleware_FailClosedPolicy checks that a broken limiter blocks
+// traffic with 503 when FailOpen is false.
+//
+// EN — 503, not 429: the failure is the server's, so clients must not read
+// it as "you sent too much".
+//
+// PT — 503, não 429: a falha é do servidor, então o cliente não pode
+// entendê-la como "você mandou demais".
+func TestMiddleware_FailClosedPolicy(t *testing.T) {
+	dummyHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	mw := middleware.New(middleware.Config{
+		Limiter:  brokenLimiter{},
+		FailOpen: false,
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/orders", nil)
+	mw(dummyHandler).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 Service Unavailable on fail-closed, got %d", rec.Code)
 	}
 }
